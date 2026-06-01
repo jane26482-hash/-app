@@ -1,0 +1,1121 @@
+﻿```react
+import React, { useState, useEffect } from 'react';
+import { 
+  AlertCircle, CheckCircle, Clock, FileWarning, 
+  MapPin, Plus, Search, Trash2, Edit, Camera, 
+  X, Mail, Home, User, Calendar as CalendarIcon,
+  ChevronLeft, ChevronRight, ClipboardList
+} from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, onAuthStateChanged, signInAnonymously, signInWithCustomToken 
+} from 'firebase/auth';
+import { 
+  getFirestore, collection, doc, getDoc, setDoc, 
+  onSnapshot, addDoc, updateDoc, deleteDoc 
+} from 'firebase/firestore';
+
+
+// --- Firebase 초기화 ---
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-facility-app';
+
+
+// --- 상수 정의 ---
+const CATEGORIES = ['경기 중 시설 VOC', '일일 화재점검', '일일 안전 및 시설 점검'];
+const TRADES = ['전기', '소방', '기계', '건축', '안전'];
+const STATUSES = ['조치 예정', '조치 중', '조치 완료'];
+const LOG_CATEGORIES = ['일일 시설안전 점검', '일일 화재점검']; // 캘린더용 대분류
+
+
+// ★ 여기에 지도 이미지 파일의 경로를 적어줍니다. (public 폴더 내 9403.jpg)
+const MAP_IMAGE_URL = "/9403.jpg"; 
+
+
+export default function FacilityManagementApp() {
+  const [user, setUser] = useState(null);
+  const [userProfile, setUserProfile] = useState(null);
+  
+  // 데이터 상태
+  const [reports, setReports] = useState([]);      // 시설 VOC 데이터
+  const [dailyLogs, setDailyLogs] = useState([]);  // 점검일지 데이터
+  
+  // 뷰 컨트롤 상태
+  const [activeTab, setActiveTab] = useState('voc'); // 'voc' | 'calendar'
+  const [currentView, setCurrentView] = useState('loading');
+  const [selectedReport, setSelectedReport] = useState(null);
+  
+  const [toastMsg, setToastMsg] = useState('');
+
+
+  // VOC 필터 상태
+  const [searchTerm, setSearchTerm] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [emergencyFilter, setEmergencyFilter] = useState(false);
+
+
+  // --- 인증 및 초기 데이터 로드 ---
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error("Auth error:", err);
+      }
+    };
+    initAuth();
+
+
+    const unsubscribeAuth = onAuthStateChanged(auth, async (u) => {
+      setUser(u);
+      if (u) {
+        const userRef = doc(db, 'artifacts', appId, 'public', 'data', 'users', u.uid);
+        const userSnap = await getDoc(userRef);
+        if (userSnap.exists()) {
+          setUserProfile(userSnap.data());
+          setCurrentView('dashboard');
+        } else {
+          setCurrentView('register');
+        }
+      } else {
+        setCurrentView('loading');
+      }
+    });
+
+
+    return () => unsubscribeAuth();
+  }, []);
+
+
+  // --- 데이터 실시간 동기화 (VOC & 점검일지) ---
+  useEffect(() => {
+    if (!user || !userProfile) return;
+
+
+    // VOC 데이터 불러오기
+    const reportsRef = collection(db, 'artifacts', appId, 'public', 'data', 'reports');
+    const unsubscribeReports = onSnapshot(reportsRef, (snap) => {
+      const data = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      data.sort((a, b) => b.createdAt - a.createdAt);
+      setReports(data);
+    }, (err) => {
+      console.error("Firestore error:", err);
+      showToast("데이터를 불러오는 중 오류가 발생했습니다.");
+    });
+
+
+    // 점검일지(캘린더용) 데이터 불러오기
+    const logsRef = collection(db, 'artifacts', appId, 'public', 'data', 'dailyLogs');
+    const unsubscribeLogs = onSnapshot(logsRef, (snap) => {
+      const data = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      setDailyLogs(data);
+    }, (err) => {
+      console.error("Firestore error:", err);
+    });
+
+
+    return () => { unsubscribeReports(); unsubscribeLogs(); };
+  }, [user, userProfile]);
+
+
+  const showToast = (msg) => {
+    setToastMsg(msg);
+    setTimeout(() => setToastMsg(''), 5000);
+  };
+
+
+  // --- 메인 렌더링 분기 ---
+  if (currentView === 'loading') {
+    return <div className="min-h-screen flex items-center justify-center bg-gray-50 text-gray-500 font-medium">시스템 데이터를 불러오는 중입니다...</div>;
+  }
+
+
+  if (currentView === 'register') {
+    return <RegisterForm user={user} setProfile={setUserProfile} setView={setCurrentView} showToast={showToast} />;
+  }
+
+
+  // --- VOC 필터링 및 카운트 ---
+  const filteredReports = reports.filter(r => {
+    const matchSearch = r.title.includes(searchTerm) || r.locationDesc.includes(searchTerm);
+    const matchStatus = statusFilter ? r.status === statusFilter : true;
+    const matchEmergency = emergencyFilter ? r.isEmergency === true : true;
+    return matchSearch && matchStatus && matchEmergency;
+  });
+
+
+  const countPending = reports.filter(r => r.status === '조치 예정').length;
+  const countInProgress = reports.filter(r => r.status === '조치 중').length;
+  const countCompleted = reports.filter(r => r.status === '조치 완료').length;
+  const countEmergency = reports.filter(r => r.isEmergency).length;
+
+
+  return (
+    <div className="min-h-screen bg-gray-50 flex flex-col font-sans">
+      {/* --- 공통 상단 헤더 --- */}
+      <header className="bg-slate-800 text-white shadow-md sticky top-0 z-10">
+        <div className="w-full px-4 md:px-8 h-16 flex items-center justify-between">
+          <div className="flex items-center gap-2 cursor-pointer hover:opacity-80 transition-opacity" onClick={() => {setCurrentView('dashboard'); setActiveTab('voc');}}>
+            <FileWarning size={24} className="text-yellow-400" />
+            <span className="font-bold text-lg tracking-tight">업무용 시설/안전 점검 시스템</span>
+          </div>
+          <div className="flex items-center gap-2 text-sm bg-slate-700 px-3 py-1.5 rounded-full">
+            <User size={16} />
+            <span className="font-medium">{userProfile?.name} 님</span>
+          </div>
+        </div>
+      </header>
+
+
+      {/* 가로 폭 제한을 완전히 푼(w-full) 메인 컨테이너 */}
+      <main className="flex-1 w-full max-w-full mx-auto p-3 md:p-6 flex flex-col gap-6">
+        
+        {currentView !== 'dashboard' && (
+          <button 
+            onClick={() => { setCurrentView('dashboard'); setSelectedReport(null); }}
+            className="flex items-center gap-2 text-slate-600 hover:text-slate-900 w-fit font-bold bg-white px-4 py-2.5 rounded-xl shadow-sm border border-gray-200 transition-all hover:shadow-md mx-auto max-w-7xl w-full"
+          >
+            <Home size={18} /> <span>대시보드로 돌아가기</span>
+          </button>
+        )}
+
+
+        {/* --- 대시보드 뷰 (탭 스위치 포함) --- */}
+        {currentView === 'dashboard' && (
+          <div className="w-full max-w-[1800px] mx-auto flex flex-col gap-6">
+            {/* 탭 네비게이션 */}
+            <div className="flex bg-white p-1.5 rounded-xl shadow-sm border border-gray-200 w-fit">
+              <button 
+                onClick={() => setActiveTab('voc')}
+                className={`px-6 py-3 rounded-lg text-sm font-bold flex items-center gap-2 transition-all ${activeTab === 'voc' ? 'bg-slate-800 text-white shadow-md' : 'text-gray-600 hover:bg-gray-100'}`}
+              >
+                <FileWarning size={18} /> 시설안전관리
+              </button>
+              <button 
+                onClick={() => setActiveTab('calendar')}
+                className={`px-6 py-3 rounded-lg text-sm font-bold flex items-center gap-2 transition-all ${activeTab === 'calendar' ? 'bg-slate-800 text-white shadow-md' : 'text-gray-600 hover:bg-gray-100'}`}
+              >
+                <CalendarIcon size={18} /> 일일 점검일지
+              </button>
+            </div>
+
+
+            {/* --- 1. 시설안전관리 탭 내용 --- */}
+            {activeTab === 'voc' && (
+              <div className="w-full max-w-7xl">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
+                  <StatusCard title="조치 예정" count={countPending} color="bg-red-50 text-red-700 border-red-200" icon={<AlertCircle />} />
+                  <StatusCard title="조치 중" count={countInProgress} color="bg-yellow-50 text-yellow-700 border-yellow-200" icon={<Clock />} />
+                  <StatusCard title="조치 완료" count={countCompleted} color="bg-green-50 text-green-700 border-green-200" icon={<CheckCircle />} />
+                  <StatusCard title="긴급 건" count={countEmergency} color="bg-purple-50 text-purple-700 border-purple-200" icon={<FileWarning />} isEmergency />
+                </div>
+
+
+                <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-200 flex flex-col md:flex-row gap-4 items-center justify-between mb-6">
+                  <div className="flex flex-wrap gap-2 w-full md:w-auto">
+                    <select 
+                      className="p-2.5 border border-gray-300 rounded-lg bg-gray-50 outline-none focus:ring-2 focus:ring-blue-500 text-sm font-bold"
+                      value={statusFilter}
+                      onChange={(e) => setStatusFilter(e.target.value)}
+                    >
+                      <option value="">모든 진행상태</option>
+                      {STATUSES.map(s => <option key={s} value={s}>{s}</option>)}
+                    </select>
+                    <button 
+                      onClick={() => setEmergencyFilter(!emergencyFilter)}
+                      className={`px-4 py-2.5 border rounded-lg text-sm flex items-center gap-2 transition-colors font-bold ${
+                        emergencyFilter ? 'bg-purple-600 text-white border-purple-600 shadow-sm' : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+                      }`}
+                    >
+                      <AlertCircle size={16} /> {emergencyFilter ? '긴급 건만 보는 중' : '긴급 건만 보기'}
+                    </button>
+                  </div>
+
+
+                  <div className="flex gap-2 w-full md:w-auto">
+                    <div className="relative flex-1 md:w-80">
+                      <Search size={18} className="absolute left-3 top-3 text-gray-400" />
+                      <input 
+                        type="text" 
+                        placeholder="제목 또는 위치 검색..." 
+                        className="w-full pl-10 pr-4 py-2.5 border border-gray-300 rounded-lg bg-gray-50 focus:ring-2 focus:ring-blue-500 outline-none text-sm font-medium"
+                        value={searchTerm}
+                        onChange={(e) => setSearchTerm(e.target.value)}
+                      />
+                    </div>
+                    <button 
+                      onClick={() => { setSelectedReport(null); setCurrentView('form'); }}
+                      className="bg-blue-600 hover:bg-blue-700 text-white px-6 py-2.5 rounded-lg flex items-center gap-2 font-bold shrink-0 transition-all shadow-sm hover:shadow-md active:scale-95"
+                    >
+                      <Plus size={18} /> 신규 등록
+                    </button>
+                  </div>
+                </div>
+
+
+                <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden w-full">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm whitespace-nowrap">
+                      <thead className="bg-gray-100 border-b border-gray-200 text-gray-700">
+                        <tr>
+                          <th className="p-4 font-bold w-16 text-center">긴급</th>
+                          <th className="p-4 font-bold">대분류</th>
+                          <th className="p-4 font-bold">공종</th>
+                          <th className="p-4 font-bold w-full">제목</th>
+                          <th className="p-4 font-bold">점검자</th>
+                          <th className="p-4 font-bold">점검일자</th>
+                          <th className="p-4 font-bold">조치결과</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {filteredReports.length === 0 ? (
+                          <tr>
+                            <td colSpan="7" className="p-12 text-center text-gray-500 font-medium">
+                              등록된 점검 내역이 없거나 검색 결과가 없습니다.
+                            </td>
+                          </tr>
+                        ) : (
+                          filteredReports.map(report => (
+                            <tr 
+                              key={report.id} 
+                              onClick={() => { setSelectedReport(report); setCurrentView('detail'); }}
+                              className="hover:bg-blue-50 cursor-pointer transition-colors"
+                            >
+                              <td className="p-4 text-center">
+                                {report.isEmergency && (
+                                  <span className="bg-red-100 text-red-700 px-2 py-1 rounded text-xs font-black shadow-sm">긴급</span>
+                                )}
+                              </td>
+                              <td className="p-4 text-gray-600 font-medium">{report.category}</td>
+                              <td className="p-4 text-gray-800 font-bold">{report.trade}</td>
+                              <td className="p-4 font-bold text-gray-900 overflow-hidden text-ellipsis max-w-[200px] md:max-w-md">{report.title}</td>
+                              <td className="p-4 text-gray-600 font-medium">{report.inspectorName}</td>
+                              <td className="p-4 text-gray-600 font-medium">{report.date}</td>
+                              <td className="p-4">
+                                <span className={`px-3 py-1 rounded-full text-xs font-black ${
+                                  report.status === '조치 완료' ? 'bg-green-100 text-green-700 border border-green-200' :
+                                  report.status === '조치 중' ? 'bg-yellow-100 text-yellow-700 border border-yellow-200' :
+                                  'bg-gray-100 text-gray-700 border border-gray-200'
+                                }`}>
+                                  {report.status}
+                                </span>
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+
+
+            {/* --- 2. 점검일지 (캘린더) 탭 내용 --- */}
+            {activeTab === 'calendar' && (
+              <CalendarView 
+                logs={dailyLogs} 
+                userProfile={userProfile} 
+                db={db} 
+                appId={appId} 
+                showToast={showToast} 
+              />
+            )}
+          </div>
+        )}
+
+
+        {/* --- 폼(작성/수정) 뷰 --- */}
+        {currentView === 'form' && (
+          <div className="w-full max-w-7xl mx-auto">
+            <ReportForm 
+              userProfile={userProfile} 
+              existingData={selectedReport} 
+              onSave={() => setCurrentView('dashboard')} 
+              onCancel={() => setCurrentView(selectedReport ? 'detail' : 'dashboard')}
+              showToast={showToast}
+            />
+          </div>
+        )}
+
+
+        {/* --- 상세 보기 뷰 --- */}
+        {currentView === 'detail' && selectedReport && (
+          <div className="w-full max-w-7xl mx-auto">
+            <ReportDetail 
+              report={selectedReport} 
+              userProfile={userProfile}
+              onEdit={() => setCurrentView('form')}
+              onDelete={() => setCurrentView('dashboard')}
+              showToast={showToast}
+            />
+          </div>
+        )}
+
+
+      </main>
+
+
+      {toastMsg && (
+        <div className="fixed bottom-6 right-6 bg-slate-900 text-white px-6 py-4 rounded-xl shadow-2xl flex items-center gap-3 z-50 animate-bounce">
+          <Mail size={20} className="text-blue-400" /> 
+          <span className="font-bold">{toastMsg}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+// ==========================================
+// 점검일지(캘린더) 컴포넌트
+// ==========================================
+function CalendarView({ logs, userProfile, db, appId, showToast }) {
+  const [currentDate, setCurrentDate] = useState(new Date());
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [selectedDateStr, setSelectedDateStr] = useState('');
+  
+  // 커스텀 삭제 확인 팝업 상태
+  const [deleteTargetId, setDeleteTargetId] = useState(null);
+
+
+  const [category, setCategory] = useState(LOG_CATEGORIES[0]);
+  const [location, setLocation] = useState('');
+  const [inspectorName, setInspectorName] = useState(userProfile.name);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [formError, setFormError] = useState('');
+
+
+  const year = currentDate.getFullYear();
+  const month = currentDate.getMonth(); 
+  
+  const handlePrevMonth = () => setCurrentDate(new Date(year, month - 1, 1));
+  const handleNextMonth = () => setCurrentDate(new Date(year, month + 1, 1));
+  const handleToday = () => setCurrentDate(new Date());
+
+
+  const firstDayOfWeek = new Date(year, month, 1).getDay();
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+
+
+  const formatToLocalYMD = (y, m, d) => {
+    return `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  };
+
+
+  const todayStr = formatToLocalYMD(new Date().getFullYear(), new Date().getMonth(), new Date().getDate());
+
+
+  const calendarCells = [];
+  for (let i = 0; i < firstDayOfWeek; i++) calendarCells.push(null);
+  for (let i = 1; i <= daysInMonth; i++) calendarCells.push(i);
+
+
+  const handleDayClick = (day) => {
+    if (!day) return;
+    const dateStr = formatToLocalYMD(year, month, day);
+    setSelectedDateStr(dateStr);
+    
+    setCategory(LOG_CATEGORIES[0]);
+    setLocation('');
+    setInspectorName(userProfile.name);
+    setFormError('');
+    setIsModalOpen(true);
+  };
+
+
+  const handleSaveLog = async () => {
+    if (!location.trim() || !inspectorName.trim()) {
+      setFormError('점검 위치와 점검자를 모두 입력해주세요.');
+      return;
+    }
+    setIsSubmitting(true);
+    try {
+      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'dailyLogs'), {
+        date: selectedDateStr,
+        category,
+        location,
+        inspectorName,
+        inspectorUid: userProfile.uid,
+        createdAt: Date.now()
+      });
+      showToast('점검 일지가 저장되었습니다.');
+      setIsModalOpen(false);
+    } catch (err) {
+      console.error(err);
+      setFormError('저장 중 오류가 발생했습니다.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+
+  // 삭제 팝업 트리거
+  const confirmDeleteLog = (e, logId) => {
+    e.stopPropagation(); 
+    setDeleteTargetId(logId);
+  };
+
+
+  const executeDeleteLog = async () => {
+    if (!deleteTargetId) return;
+    try {
+      await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'dailyLogs', deleteTargetId));
+      showToast('점검 내역이 삭제되었습니다.');
+    } catch (e) {
+      console.error(e);
+      showToast('삭제 중 오류가 발생했습니다.');
+    }
+    setDeleteTargetId(null);
+  };
+
+
+  return (
+    <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-4 md:p-8 w-full animate-in fade-in duration-300">
+      
+      <div className="flex items-center justify-between mb-6">
+        <div className="flex items-center gap-3 md:gap-4">
+          <button onClick={handlePrevMonth} className="p-2 hover:bg-gray-100 rounded-full transition-colors border border-gray-200 shadow-sm"><ChevronLeft size={24}/></button>
+          <h2 className="text-xl md:text-3xl font-black text-slate-800 tracking-tight">{year}년 {month + 1}월</h2>
+          <button onClick={handleNextMonth} className="p-2 hover:bg-gray-100 rounded-full transition-colors border border-gray-200 shadow-sm"><ChevronRight size={24}/></button>
+        </div>
+        <button onClick={handleToday} className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold rounded-xl transition-all shadow-sm border border-slate-200 text-sm whitespace-nowrap shrink-0">
+          오늘로 이동
+        </button>
+      </div>
+
+
+      <div className="grid grid-cols-7 gap-px bg-gray-200 border border-gray-200 rounded-t-xl overflow-hidden shadow-sm">
+        {['일', '월', '화', '수', '목', '금', '토'].map((day, idx) => (
+          <div key={day} className={`bg-slate-50 py-3 text-center text-base font-black ${idx === 0 ? 'text-red-600' : idx === 6 ? 'text-blue-600' : 'text-slate-700'}`}>
+            {day}
+          </div>
+        ))}
+      </div>
+
+
+      <div className="grid grid-cols-7 gap-px bg-gray-200 border-x border-b border-gray-200 rounded-b-xl shadow-inner w-full min-h-[700px]">
+        {calendarCells.map((day, idx) => {
+          if (!day) return <div key={`empty-${idx}`} className="bg-white/50 min-h-[160px]"></div>;
+          
+          const dateStr = formatToLocalYMD(year, month, day);
+          const isToday = dateStr === todayStr; 
+          const dayLogs = logs.filter(log => log.date === dateStr);
+          
+          return (
+            <div 
+              key={`day-${day}`} 
+              onClick={() => handleDayClick(day)}
+              className={`bg-white cursor-pointer transition-all flex flex-col group relative overflow-hidden ${
+                isToday 
+                  ? 'min-h-[160px] border-[3px] border-blue-500 shadow-xl z-10 scale-[1.02] bg-blue-50/10 p-3 ring-4 ring-blue-100/50' 
+                  : 'min-h-[160px] p-2 hover:bg-blue-50/50'
+              }`}
+            >
+              <div className="flex justify-between items-start mb-2 shrink-0">
+                <span className={`text-base font-black flex items-center justify-center rounded-full ${
+                  isToday ? 'bg-blue-600 text-white shadow-md w-8 h-8' : 'w-7 h-7 text-slate-700 group-hover:text-blue-600'
+                }`}>
+                  {day}
+                </span>
+                <span className="opacity-0 group-hover:opacity-100 transition-opacity text-blue-400 p-0.5">
+                  <Plus size={isToday ? 18 : 16}/>
+                </span>
+              </div>
+              
+              <div className="flex flex-col gap-1.5 flex-1 overflow-y-auto pr-1 pb-1">
+                {dayLogs.map(log => {
+                  const isSafety = log.category === '일일 시설안전 점검';
+                  const themeClasses = isSafety ? 'bg-slate-50 border-blue-400' : 'bg-slate-50 border-red-400';
+
+
+                  return (
+                    <div 
+                      key={log.id} 
+                      className={`relative group/log px-2 py-2.5 rounded-lg border-l-4 shadow-sm text-left transition-all hover:-translate-y-0.5 shrink-0 ${themeClasses}`}
+                    >
+                      {log.inspectorUid === userProfile.uid && (
+                        <button 
+                          onClick={(e) => confirmDeleteLog(e, log.id)} 
+                          className="absolute top-1.5 right-1.5 opacity-0 group-hover/log:opacity-100 bg-red-50 text-red-600 rounded p-1 hover:bg-red-600 hover:text-white transition-all shadow-sm z-20"
+                          title="기록 삭제"
+                        >
+                          <Trash2 size={12}/>
+                        </button>
+                      )}
+
+
+                      <div className="flex flex-col gap-0.5 w-full pr-5">
+                        <span className="text-[11px] xl:text-xs font-black text-slate-800 leading-tight">
+                          {log.category}
+                        </span>
+                        <span className="text-[10px] xl:text-[11px] font-bold text-slate-600 leading-tight mt-0.5">
+                          -{log.location}
+                        </span>
+                        <span className="text-[10px] xl:text-[11px] font-bold text-slate-600 leading-tight">
+                          -{log.inspectorName}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+
+      {isModalOpen && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center z-50 p-4 animate-in fade-in duration-200">
+          <div className="bg-white rounded-3xl w-full max-w-md shadow-2xl overflow-hidden scale-in-center">
+            <div className="bg-slate-800 p-5 flex justify-between items-center text-white border-b border-slate-700">
+              <h3 className="font-black text-lg flex items-center gap-2">
+                <ClipboardList size={22} className="text-blue-400"/> {selectedDateStr} 점검 등록
+              </h3>
+              <button onClick={() => setIsModalOpen(false)} className="hover:bg-white/20 p-1.5 rounded-full transition-colors"><X size={20}/></button>
+            </div>
+            
+            <div className="p-7 space-y-6">
+              {formError && <div className="text-red-600 text-sm font-bold bg-red-50 p-3 rounded-xl border border-red-200 flex items-center gap-2"><AlertCircle size={16}/> {formError}</div>}
+
+
+              <div>
+                <label className="block text-sm font-bold text-gray-700 mb-2">대분류 선택 *</label>
+                <select 
+                  value={category} onChange={e => setCategory(e.target.value)} 
+                  className="w-full p-3.5 border border-gray-300 rounded-xl bg-gray-50 focus:ring-2 focus:ring-blue-500 font-bold text-gray-800 transition-colors"
+                >
+                  {LOG_CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="block text-sm font-bold text-gray-700 mb-2">점검 위치 *</label>
+                <input 
+                  type="text" value={location} onChange={e => setLocation(e.target.value)} 
+                  className="w-full p-3.5 border border-gray-300 rounded-xl bg-gray-50 focus:ring-2 focus:ring-blue-500 font-bold text-gray-800 placeholder-gray-400 transition-colors" 
+                  placeholder="예: 북문 출입구, 주경기장 소화전 등" 
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-bold text-gray-700 mb-2">점검자 *</label>
+                <input 
+                  type="text" value={inspectorName} onChange={e => setInspectorName(e.target.value)} 
+                  className="w-full p-3.5 border border-gray-300 rounded-xl bg-gray-50 focus:ring-2 focus:ring-blue-500 font-bold text-gray-800 placeholder-gray-400 transition-colors" 
+                  placeholder="점검자 이름" 
+                />
+              </div>
+
+
+              <div className="pt-2 flex gap-3">
+                <button 
+                  onClick={() => setIsModalOpen(false)} 
+                  className="flex-1 py-4 bg-gray-100 hover:bg-gray-200 font-black rounded-xl text-gray-700 transition-colors"
+                >
+                  취소
+                </button>
+                <button 
+                  onClick={handleSaveLog} disabled={isSubmitting} 
+                  className="flex-[2] py-4 bg-blue-600 hover:bg-blue-700 text-white font-black rounded-xl disabled:opacity-50 transition-colors shadow-md active:scale-95"
+                >
+                  {isSubmitting ? '저장 중...' : '저장하기'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+
+      {deleteTargetId && (
+        <ConfirmModal 
+          title="점검일지 삭제"
+          message="정말로 이 점검 기록을 캘린더에서 삭제하시겠습니까?"
+          onConfirm={executeDeleteLog}
+          onCancel={() => setDeleteTargetId(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+
+// ==========================================
+// 공용 커스텀 모달
+// ==========================================
+function ConfirmModal({ title, message, onConfirm, onCancel }) {
+  return (
+    <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center z-[100] p-4 animate-in fade-in duration-200">
+      <div className="bg-white rounded-3xl w-full max-w-sm shadow-2xl overflow-hidden scale-in-center p-8 text-center border border-gray-100">
+        <div className="bg-red-50 w-20 h-20 rounded-full flex items-center justify-center mx-auto mb-5">
+          <Trash2 size={40} className="text-red-500" />
+        </div>
+        <h3 className="text-xl font-black text-gray-900 mb-3">{title}</h3>
+        <p className="text-sm text-gray-500 mb-8 font-bold leading-relaxed break-keep">{message}</p>
+        <div className="flex gap-3">
+          <button onClick={onCancel} className="flex-1 py-3.5 bg-gray-100 hover:bg-gray-200 text-gray-700 font-black rounded-xl transition-colors">취소</button>
+          <button onClick={onConfirm} className="flex-1 py-3.5 bg-red-600 hover:bg-red-700 text-white font-black rounded-xl transition-colors shadow-md">삭제하기</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
+// ==========================================
+// 하위 컴포넌트 정의
+// ==========================================
+
+
+function CustomImageMap({ location, onChange }) {
+  return (
+    <div className="relative w-full h-[400px] bg-[#e5e5e5] rounded-xl overflow-hidden shadow-inner group select-none cursor-crosshair border border-gray-300">
+      <img 
+        src={MAP_IMAGE_URL} 
+        alt="문학경기장 지도" 
+        className="w-full h-full object-cover"
+        draggable="false"
+        onError={(e) => {
+          e.target.onerror = null; 
+          e.target.src = "https://via.placeholder.com/800x600?text=public+폴더에+9403.jpg+파일을+넣어주세요";
+        }}
+      />
+      <div 
+        className="absolute inset-0 bg-black/0 hover:bg-black/10 transition-colors z-10"
+        onClick={(e) => {
+          if (!onChange) return;
+          const rect = e.currentTarget.getBoundingClientRect();
+          const px = ((e.clientX - rect.left) / rect.width) * 100;
+          const py = ((e.clientY - rect.top) / rect.height) * 100;
+          onChange({ x: px, y: py });
+        }}
+      >
+        {location && (
+          <MapPin 
+            size={42} 
+            className="absolute -translate-x-1/2 -translate-y-full drop-shadow-[0_4px_6px_rgba(0,0,0,0.8)] pointer-events-none transition-all duration-200" 
+            style={{ left: `${location.x}%`, top: `${location.y}%`, color: '#ef4444', fill: 'white' }} 
+          />
+        )}
+        {!location && onChange && (
+           <div className="absolute top-4 left-4 bg-black/75 text-white text-sm font-bold px-4 py-2.5 rounded-lg shadow-md opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none border border-black/80">
+             이미지의 원하는 위치를 클릭하여 핀을 꽂아주세요.
+           </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+
+function StatusCard({ title, count, color, icon }) {
+  return (
+    <div className={`p-5 rounded-2xl border ${color} flex items-center justify-between shadow-sm bg-white bg-opacity-60 backdrop-blur-sm transition-transform hover:scale-105`}>
+      <div>
+        <h3 className="text-sm font-bold opacity-80 mb-1">{title}</h3>
+        <p className="text-3xl font-black tracking-tight">{count}<span className="text-base font-bold ml-1">건</span></p>
+      </div>
+      <div className={`p-3 rounded-full bg-white bg-opacity-50 shadow-sm`}>
+        {icon}
+      </div>
+    </div>
+  );
+}
+
+
+function RegisterForm({ user, setProfile, setView, showToast }) {
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [loading, setLoading] = useState(false);
+
+
+  const handleRegister = async (e) => {
+    e.preventDefault();
+    if (!name.trim() || !email.trim()) {
+      showToast('이름과 이메일을 모두 입력해주세요.');
+      return;
+    }
+    setLoading(true);
+    try {
+      const userData = { uid: user.uid, name, email, createdAt: Date.now() };
+      await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', user.uid), userData);
+      setProfile(userData);
+      setView('dashboard');
+      showToast('성공적으로 가입되었습니다. 환영합니다!');
+    } catch (err) {
+      console.error("Registration error:", err);
+      showToast('가입 처리 중 오류가 발생했습니다. 다시 시도해주세요.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-slate-50 p-4 font-sans">
+      <div className="bg-white p-8 rounded-3xl shadow-xl w-full max-w-md border border-gray-100">
+        <div className="flex justify-center mb-6 text-blue-600">
+          <div className="bg-blue-50 p-5 rounded-full shadow-sm">
+            <FileWarning size={48} className="text-blue-600" />
+          </div>
+        </div>
+        <h2 className="text-2xl font-black text-center mb-3 text-slate-800">시설/안전 점검 시스템</h2>
+        <p className="text-gray-500 text-center mb-8 text-sm font-bold bg-gray-100 py-2 rounded-lg">
+          원활한 업무 기록을 위해 최초 1회 프로필 설정이 필요합니다.
+        </p>
+        <form onSubmit={handleRegister} className="flex flex-col gap-5">
+          <div>
+            <label className="block text-sm font-bold text-gray-700 mb-2">이름 (점검자명) *</label>
+            <input 
+              type="text" required
+              className="w-full p-3.5 border border-gray-300 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none bg-gray-50 transition-all font-bold text-gray-800"
+              value={name} onChange={e => setName(e.target.value)}
+              placeholder="예: 홍길동"
+            />
+          </div>
+          <div>
+            <label className="block text-sm font-bold text-gray-700 mb-2">업무용 이메일 *</label>
+            <input 
+              type="email" required
+              className="w-full p-3.5 border border-gray-300 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none bg-gray-50 transition-all font-bold text-gray-800"
+              value={email} onChange={e => setEmail(e.target.value)}
+              placeholder="예: work@company.com"
+            />
+          </div>
+          <button 
+            type="submit" disabled={loading}
+            className="w-full bg-blue-600 hover:bg-blue-700 text-white font-black py-4 rounded-xl mt-4 transition-all disabled:opacity-50 shadow-md hover:shadow-lg active:scale-95 text-lg"
+          >
+            {loading ? '등록 중...' : '시스템 시작하기'}
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+
+function ReportForm({ userProfile, existingData, onSave, onCancel, showToast }) {
+  const [formData, setFormData] = useState(existingData || {
+    category: CATEGORIES[0], title: '', trade: TRADES[0],
+    inspectorName: userProfile.name, inspectorEmail: userProfile.email, inspectorUid: userProfile.uid,
+    date: new Date().toISOString().split('T')[0], status: STATUSES[0], isEmergency: false,
+    photoBase64: '', photoDesc: '', location: null, locationDesc: '', remarks: ''
+  });
+  const [error, setError] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+
+  const handleChange = (field, value) => {
+    setFormData(prev => ({ ...prev, [field]: value }));
+    if (error) setError('');
+  };
+
+
+  const handleImageUpload = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const img = new Image();
+      img.src = event.target.result;
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        const MAX_WIDTH = 800;
+        let scaleSize = 1;
+        if (img.width > MAX_WIDTH) scaleSize = MAX_WIDTH / img.width;
+        canvas.width = img.width * scaleSize;
+        canvas.height = img.height * scaleSize;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        handleChange('photoBase64', canvas.toDataURL('image/jpeg', 0.7));
+      };
+    };
+    reader.readAsDataURL(file);
+  };
+
+
+  const validate = () => {
+    const requiredFields = ['title', 'date', 'photoBase64', 'photoDesc', 'locationDesc'];
+    for (let key of requiredFields) {
+      if (!formData[key] || String(formData[key]).trim() === '') return false;
+    }
+    if (!formData.location) return false; 
+    return true;
+  };
+
+
+  const handleSubmit = async () => {
+    if (!validate()) {
+      setError('비고란을 제외한 모든 필수 항목(사진, 지도 위치 클릭 포함)을 확인해주세요.');
+      return;
+    }
+    setIsSubmitting(true);
+    try {
+      const reportsRef = collection(db, 'artifacts', appId, 'public', 'data', 'reports');
+      const dataToSave = { ...formData, updatedAt: Date.now() };
+      let emailTriggered = false;
+      
+      if (existingData) {
+        await updateDoc(doc(reportsRef, existingData.id), dataToSave);
+        if (existingData.status !== '조치 완료' && formData.status === '조치 완료') emailTriggered = true;
+      } else {
+        dataToSave.createdAt = Date.now();
+        await addDoc(reportsRef, dataToSave);
+        if (formData.status === '조치 완료') emailTriggered = true;
+      }
+
+
+      if (emailTriggered) showToast(`[자동 메일 발송됨] 모든 사용자에게 "[${formData.title}] 조치완료" 알림 메일이 전송되었습니다.`);
+      else showToast('성공적으로 저장되었습니다.');
+      
+      onSave();
+    } catch (err) {
+      console.error(err);
+      setError('저장 처리 중 오류가 발생했습니다.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+
+  return (
+    <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-6 md:p-8 w-full max-w-7xl mx-auto">
+      <h2 className="text-2xl font-black mb-6 border-b border-gray-100 pb-4 text-slate-800 flex items-center gap-2">
+        {existingData ? <Edit size={24} className="text-blue-600"/> : <Plus size={24} className="text-blue-600"/>}
+        {existingData ? '점검 내역 수정' : '신규 점검 기록 작성'}
+      </h2>
+
+
+      {error && (
+        <div className="bg-red-50 text-red-700 p-4 rounded-xl mb-6 text-sm flex items-center gap-3 font-bold border border-red-200 shadow-sm animate-pulse">
+          <AlertCircle size={24} /> {error}
+        </div>
+      )}
+
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="md:col-span-1">
+              <label className="block text-sm font-bold text-gray-700 mb-2">대분류 *</label>
+              <select className="w-full p-3 border border-gray-300 rounded-xl bg-gray-50 font-bold text-gray-800" value={formData.category} onChange={e => handleChange('category', e.target.value)}>
+                {CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
+              </select>
+            </div>
+            <div className="md:col-span-2">
+              <label className="block text-sm font-bold text-gray-700 mb-2">공종 분류 *</label>
+              <select className="w-full p-3 border border-gray-300 rounded-xl bg-gray-50 font-bold text-gray-800" value={formData.trade} onChange={e => handleChange('trade', e.target.value)}>
+                {TRADES.map(t => <option key={t} value={t}>{t}</option>)}
+              </select>
+            </div>
+          </div>
+          
+          <div>
+            <label className="block text-sm font-bold text-gray-700 mb-2">제목 *</label>
+            <input type="text" className="w-full p-3.5 border border-gray-300 rounded-xl bg-gray-50 font-bold placeholder-gray-400 text-gray-800" value={formData.title} onChange={e => handleChange('title', e.target.value)} placeholder="예: 주경기장 2층 북측 통로 누수 발생" />
+          </div>
+
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-sm font-bold text-gray-700 mb-2">점검 날짜 *</label>
+              <input type="date" className="w-full p-3 border border-gray-300 rounded-xl bg-gray-50 font-bold text-gray-800" value={formData.date} onChange={e => handleChange('date', e.target.value)} />
+            </div>
+            <div>
+              <label className="block text-sm font-bold text-gray-700 mb-2">점검자 정보</label>
+              <input type="text" disabled className="w-full p-3 border border-gray-200 rounded-xl bg-gray-100 text-gray-500 cursor-not-allowed font-bold" value={`${formData.inspectorName}`} />
+            </div>
+          </div>
+
+
+          <div className="bg-slate-50 p-5 rounded-xl border border-slate-200">
+            <label className="block text-sm font-bold text-slate-800 mb-3">조치 결과 *</label>
+            <div className="flex flex-wrap items-center gap-4">
+              {STATUSES.map(s => (
+                <label key={s} className={`flex items-center gap-2 cursor-pointer p-3 rounded-lg border transition-all ${formData.status === s ? 'bg-blue-100 border-blue-300 text-blue-800' : 'bg-white border-gray-200 text-gray-700'}`}>
+                  <input type="radio" name="status" value={s} checked={formData.status === s} onChange={e => handleChange('status', e.target.value)} className="w-5 h-5 text-blue-600" />
+                  <span className="text-sm font-black">{s}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+
+
+          <div>
+             <label className={`flex items-center gap-3 cursor-pointer p-4 border rounded-xl w-full transition-all shadow-sm ${formData.isEmergency ? 'bg-red-100 border-red-300 text-red-800' : 'bg-red-50 border-red-200 text-red-800'}`}>
+                <input type="checkbox" checked={formData.isEmergency} onChange={e => handleChange('isEmergency', e.target.checked)} className="w-6 h-6 accent-red-600 rounded" />
+                <span className="font-black text-base">🚨 긴급 건으로 분류 (강조 표시)</span>
+             </label>
+          </div>
+        </div>
+
+
+        <div className="space-y-6 lg:pl-8 lg:border-l border-gray-100">
+          <div>
+            <label className="block text-sm font-bold text-gray-700 mb-2 flex items-center gap-2"><Camera size={18} className="text-blue-600"/> 사진 대지 첨부 *</label>
+            <div className="mt-1 flex items-center justify-center w-full">
+              {formData.photoBase64 ? (
+                <div className="relative w-full rounded-xl overflow-hidden border border-gray-300 bg-gray-100 flex justify-center shadow-inner group">
+                  <img src={formData.photoBase64} alt="첨부" className="max-w-full object-contain max-h-64" />
+                  <button onClick={() => handleChange('photoBase64', '')} className="absolute top-3 right-3 bg-red-500 text-white p-2 rounded-full hover:bg-red-600 shadow-md opacity-0 group-hover:opacity-100" title="사진 삭제"><X size={20} /></button>
+                </div>
+              ) : (
+                <label className="flex flex-col items-center justify-center w-full h-48 border-2 border-gray-300 border-dashed rounded-xl cursor-pointer bg-gray-50 hover:bg-gray-100 hover:border-blue-400 group">
+                  <div className="flex flex-col items-center justify-center pt-5 pb-6">
+                    <Camera className="w-12 h-12 mb-3 text-gray-400 group-hover:text-blue-500" />
+                    <p className="text-sm text-gray-500 font-bold group-hover:text-blue-600">클릭하여 현장 사진 업로드</p>
+                  </div>
+                  <input type="file" className="hidden" accept="image/jpeg, image/png" onChange={handleImageUpload} />
+                </label>
+              )}
+            </div>
+          </div>
+          <div>
+            <label className="block text-sm font-bold text-gray-700 mb-2">사진 상세 설명 *</label>
+            <textarea className="w-full p-3.5 border border-gray-300 rounded-xl bg-gray-50 font-medium placeholder-gray-400 text-gray-800 resize-none h-24" value={formData.photoDesc} onChange={e => handleChange('photoDesc', e.target.value)} placeholder="첨부한 사진의 현장 상황에 대해 기술해주세요." />
+          </div>
+
+
+          <div>
+            <label className="block text-sm font-bold text-gray-700 mb-2 flex items-center gap-2"><MapPin size={18} className="text-blue-600"/> 위치 지정 (이미지 위 클릭) *</label>
+            <CustomImageMap location={formData.location} onChange={(loc) => handleChange('location', loc)} />
+          </div>
+          <div>
+            <label className="block text-sm font-bold text-gray-700 mb-2">상세 위치 설명 *</label>
+            <input type="text" className="w-full p-3.5 border border-gray-300 rounded-xl bg-gray-50 font-bold placeholder-gray-400 text-gray-800" value={formData.locationDesc} onChange={e => handleChange('locationDesc', e.target.value)} placeholder="예: 야구장 1루측 내야석 출입구 인근" />
+          </div>
+        </div>
+
+
+        <div className="lg:col-span-2 mt-2 pt-6 border-t border-gray-100">
+          <label className="block text-sm font-bold text-gray-700 mb-2">비고 (선택사항)</label>
+          <textarea className="w-full p-3.5 border border-gray-300 rounded-xl bg-gray-50 font-medium placeholder-gray-400 text-gray-800 resize-none h-28" value={formData.remarks} onChange={e => handleChange('remarks', e.target.value)} placeholder="기타 참고사항이나 추가 전달사항이 있다면 입력해주세요." />
+        </div>
+      </div>
+
+
+      <div className="flex gap-4 mt-8 pt-6 border-t border-gray-200">
+        <button onClick={onCancel} className="flex-1 py-4 bg-gray-100 hover:bg-gray-200 text-gray-700 font-black rounded-xl shadow-sm text-lg">취소</button>
+        <button onClick={handleSubmit} disabled={isSubmitting} className="flex-[2] py-4 bg-blue-600 hover:bg-blue-700 text-white font-black rounded-xl disabled:opacity-50 shadow-md text-lg flex items-center justify-center gap-2">
+          {isSubmitting ? '저장 처리 중...' : '저장 완료하기'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+
+function ReportDetail({ report, userProfile, onEdit, onDelete, showToast }) {
+  const isAuthor = report.inspectorUid === userProfile.uid;
+  
+  const [showConfirm, setShowConfirm] = useState(false);
+
+
+  const executeDelete = async () => {
+    try {
+      await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'reports', report.id));
+      showToast('기록이 삭제되었습니다.');
+      onDelete();
+    } catch (err) {
+      showToast('삭제 중 오류가 발생했습니다.');
+    }
+  };
+
+
+  return (
+    <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-6 md:p-8 w-full max-w-7xl mx-auto relative">
+      {showConfirm && (
+        <ConfirmModal 
+          title="VOC 기록 삭제" 
+          message="정말로 이 점검 기록을 삭제하시겠습니까? (삭제된 데이터는 복구할 수 없습니다)" 
+          onConfirm={executeDelete} 
+          onCancel={() => setShowConfirm(false)} 
+        />
+      )}
+
+
+      <div className="flex flex-col md:flex-row justify-between items-start mb-8 border-b border-gray-100 pb-6 gap-4">
+        <div>
+          <div className="flex items-center flex-wrap gap-2 mb-3">
+            <span className="text-sm font-black text-blue-700 bg-blue-50 px-3 py-1 rounded-full">{report.category}</span>
+            <span className="text-gray-300">|</span>
+            <span className="text-sm font-bold text-gray-600 border border-gray-200 px-3 py-1 rounded-full bg-gray-50">{report.trade}</span>
+            {report.isEmergency && <span className="bg-red-100 text-red-700 px-3 py-1 rounded-full text-xs font-black flex items-center gap-1 animate-pulse"><AlertCircle size={14}/> 긴급</span>}
+          </div>
+          <h2 className="text-2xl md:text-3xl font-black text-gray-900 leading-tight break-keep">{report.title}</h2>
+        </div>
+        <div className="text-left md:text-right shrink-0">
+          <span className={`inline-block px-4 py-2 rounded-full text-sm font-black mb-3 ${report.status === '조치 완료' ? 'bg-green-100 text-green-800' : report.status === '조치 중' ? 'bg-yellow-100 text-yellow-800' : 'bg-gray-100 text-gray-800'}`}>{report.status}</span>
+          <p className="text-sm text-gray-500 font-bold flex items-center gap-1 md:justify-end"><Clock size={14} /> 점검일: {report.date}</p>
+        </div>
+      </div>
+
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-8 mb-8">
+        <div className="flex flex-col h-full">
+          <h3 className="text-lg font-black mb-3 flex items-center gap-2 text-slate-800"><Camera size={20} className="text-blue-600"/> 현장 사진</h3>
+          {report.photoBase64 ? (
+            <div className="rounded-xl overflow-hidden border border-gray-200 bg-gray-100 h-80 flex items-center justify-center"><img src={report.photoBase64} alt="현장 사진" className="max-h-full max-w-full object-contain" /></div>
+          ) : (
+            <div className="rounded-xl border border-gray-200 bg-gray-50 h-80 flex items-center justify-center text-gray-400 font-bold">첨부된 사진 없음</div>
+          )}
+          <div className="mt-4 flex-1">
+            <span className="text-xs font-bold text-gray-500 mb-2 block"><FileWarning size={12} className="inline mr-1"/>사진 설명</span>
+            <p className="text-sm text-gray-800 p-4 bg-gray-50 rounded-xl whitespace-pre-wrap border border-gray-100 font-medium">{report.photoDesc}</p>
+          </div>
+        </div>
+
+
+        <div className="flex flex-col h-full">
+          <h3 className="text-lg font-black mb-3 flex items-center gap-2 text-slate-800"><MapPin size={20} className="text-blue-600"/> 위치 정보</h3>
+          <CustomImageMap location={report.location} />
+          <div className="mt-4 flex-1">
+            <span className="text-xs font-bold text-gray-500 mb-2 block"><MapPin size={12} className="inline mr-1"/>상세 위치</span>
+            <p className="text-sm font-black text-gray-900 p-4 bg-blue-50/50 border border-blue-100 rounded-xl flex items-start gap-2"><MapPin size={18} className="text-blue-600 shrink-0 mt-0.5"/>{report.locationDesc}</p>
+          </div>
+        </div>
+      </div>
+
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-8 bg-slate-50 p-5 rounded-xl border border-slate-100">
+        <div>
+          <span className="text-xs font-bold text-gray-500 block mb-1"><User size={12} className="inline mr-1"/>담당 점검자</span>
+          <span className="text-sm font-black text-slate-800">{report.inspectorName} <span className="text-gray-500 font-medium text-xs">({report.inspectorEmail})</span></span>
+        </div>
+        <div>
+          <span className="text-xs font-bold text-gray-500 block mb-1"><Clock size={12} className="inline mr-1"/>시스템 등록 일시</span>
+          <span className="text-sm font-black text-slate-800">{new Date(report.createdAt).toLocaleString('ko-KR')}</span>
+        </div>
+      </div>
+
+
+      {report.remarks && (
+        <div className="mb-8">
+          <h3 className="text-sm font-black mb-2 text-gray-700"><FileWarning size={14} className="inline mr-1"/>비고 및 추가 전달사항</h3>
+          <p className="text-sm text-gray-700 bg-white border border-gray-200 rounded-xl p-4 whitespace-pre-wrap font-medium">{report.remarks}</p>
+        </div>
+      )}
+
+
+      {isAuthor && (
+        <div className="flex gap-3 pt-6 border-t border-gray-200 justify-end">
+          <button onClick={onEdit} className="px-6 py-3 bg-blue-50 text-blue-700 hover:bg-blue-100 font-black rounded-xl flex items-center gap-2 border border-blue-100"><Edit size={18} /> 기록 수정</button>
+          <button onClick={() => setShowConfirm(true)} className="px-6 py-3 bg-red-50 text-red-700 hover:bg-red-100 font-black rounded-xl flex items-center gap-2 border border-red-100"><Trash2 size={18} /> 삭제</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+
+
+```
